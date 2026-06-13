@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""
+mailman3-lmtp-inject — read a message from stdin and deliver it to Mailman 3
+via LMTP.
+
+INSTALL
+    install -m 755 mailman3-lmtp-inject /etc/smrsh/
+    (or /usr/lib/smrsh/ — check your sendmail.mc smrsh path)
+
+USAGE (in /etc/aliases)
+    listname:            |mailman3-lmtp-inject listname@example.com
+    listname-bounces:    |mailman3-lmtp-inject listname-bounces@example.com
+
+EXIT CODES (sysexits.h)
+    0   success
+    75  EX_TEMPFAIL — sendmail will queue and retry
+    other          — permanent failure; sendmail bounces to sender
+"""
+
+import base64
+import email
+import email.policy
+import io
+import logging
+import os
+import re
+import smtplib
+import socket
+import sys
+from email.generator import BytesGenerator
+
+# ── Configuration ─────────────────────────────────────────────────────────────
+LMTP_HOST = "127.0.0.1"
+LMTP_PORT = 8024
+LOG_FILE  = "/var/log/mailman3-lmtp-inject.log"   # set None to disable
+
+# Content byte limit per line (excluding CRLF).
+# RFC 5321 §4.5.3.1.6 allows 998 content bytes + 2-byte CRLF = 1000 total.
+# We use 990 to absorb off-by-one differences across aiosmtpd versions.
+MAX_LINE  = 990
+# ──────────────────────────────────────────────────────────────────────────────
+
+EX_TEMPFAIL = 75
+_B64_RE     = re.compile(rb"^[A-Za-z0-9+/=]+$")
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+_handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+if LOG_FILE:
+    try:
+        _handlers.append(logging.FileHandler(LOG_FILE))
+    except OSError:
+        pass
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s %(levelname)s mailman3-lmtp-inject: %(message)s",
+    handlers=_handlers,
+)
+log = logging.getLogger(__name__)
+
+
+# ── Message pre-processing ────────────────────────────────────────────────────
+
+def strip_mbox_from_line(raw: bytes) -> bytes:
+    """Strip a leading mbox 'From ' envelope line if sendmail prepended one."""
+    if raw.startswith(b"From "):
+        eol = raw.find(b"\n")
+        if eol != -1:
+            log.debug("Stripped leading mbox From_ line")
+            return raw[eol + 1:]
+    return raw
+
+
+def _rewrap_base64_string(raw_b64: str) -> str:
+    """Re-wrap base64 at standard 76-char lines (RFC 2045 §6.8)."""
+    stripped = re.sub(r"[\r\n\s]", "", raw_b64)
+    try:
+        decoded = base64.b64decode(stripped + "==")
+        return base64.encodebytes(decoded).decode("ascii")
+    except Exception:
+        log.debug("Malformed base64 — re-chunking at 76 chars")
+        return "\n".join(stripped[i:i + 76]
+                         for i in range(0, len(stripped), 76)) + "\n"
+
+
+def _fold_text_lines(text: str, limit: int = MAX_LINE) -> str:
+    """Break text body lines exceeding *limit* by inserting bare newlines."""
+    out: list[str] = []
+    for line in text.splitlines(keepends=True):
+        bare = line.rstrip("\r\n")
+        ending = line[len(bare):] or "\n"
+        if len(bare) <= limit:
+            out.append(line)
+            continue
+        while len(bare) > limit:
+            out.append(bare[:limit] + "\n")
+            bare = bare[limit:]
+        out.append(bare + ending)
+    return "".join(out)
+
+
+# ── Phase 1: MIME-aware normalization ─────────────────────────────────────────
+
+def _mime_normalize(raw: bytes) -> bytes:
+    try:
+        msg = email.message_from_bytes(raw, policy=email.policy.compat32)
+        changed = False
+        for part in msg.walk():
+            if part.get_content_maintype() == "multipart":
+                continue
+            cte = part.get("Content-Transfer-Encoding", "").lower().strip()
+            if cte == "base64":
+                raw_payload = part.get_payload()
+                if not isinstance(raw_payload, str):
+                    continue
+                rewrapped = _rewrap_base64_string(raw_payload)
+                if rewrapped != raw_payload:
+                    part.set_payload(rewrapped)
+                    mx = max((len(ln) for ln in rewrapped.splitlines()), default=0)
+                    log.debug("Re-wrapped base64 %s; longest line now %d chars",
+                              part.get_content_type(), mx)
+                    changed = True
+            elif cte in ("7bit", "8bit", ""):
+                payload = part.get_payload()
+                if not isinstance(payload, str):
+                    continue
+                if any(len(ln.rstrip("\r\n")) > MAX_LINE
+                       for ln in payload.splitlines(keepends=True)):
+                    part.set_payload(_fold_text_lines(payload))
+                    log.debug("Folded long lines in %s", part.get_content_type())
+                    changed = True
+        if not changed:
+            log.debug("MIME normalization: no changes needed")
+            return raw
+        buf = io.BytesIO()
+        BytesGenerator(buf, mangle_from_=False, maxheaderlen=76).flatten(msg)
+        result = buf.getvalue()
+        log.debug("MIME normalization: %d → %d bytes", len(raw), len(result))
+        return result
+    except Exception as exc:
+        log.warning("MIME normalization error (%s); skipping", exc)
+        return raw
+
+
+# ── Phase 2: raw byte safety pass ─────────────────────────────────────────────
+
+def _raw_fold(data: bytes, limit: int = MAX_LINE) -> bytes:
+    """
+    Split on \\n only (matching SMTP server readline() semantics, NOT
+    splitlines() which also splits on bare \\r).
+    Normalises output to CRLF.
+    """
+    segments = data.split(b"\n")
+
+    def content(s: bytes) -> bytes:
+        return s[:-1] if s.endswith(b"\r") else s
+
+    long_segs = [(i, len(content(s)))
+                 for i, s in enumerate(segments, 1)
+                 if len(content(s)) > limit]
+
+    if not long_segs:
+        log.debug("_raw_fold: all lines ≤ %d bytes — no changes", limit)
+        return data
+
+    log.debug("_raw_fold: folding %d long line(s)", len(long_segs))
+    for lineno, length in long_segs:
+        ct = content(segments[lineno - 1])
+        log.debug("  line %d: %d bytes — %r…", lineno, length, ct[:120])
+
+    result: list[bytes] = []
+    last = len(segments) - 1
+    for i, seg in enumerate(segments):
+        ct = content(seg)
+        if len(ct) <= limit:
+            result.append(ct + (b"\r\n" if i < last else b""))
+            continue
+        fold_at = 76 if _B64_RE.match(ct) else limit
+        while len(ct) > fold_at:
+            result.append(ct[:fold_at] + b"\r\n")
+            ct = ct[fold_at:]
+        result.append(ct + (b"\r\n" if i < last else b""))
+
+    folded = b"".join(result)
+    mx = max((len(content(s)) for s in folded.split(b"\n")), default=0)
+    log.debug("_raw_fold: %d → %d bytes; max line now %d bytes",
+              len(data), len(folded), mx)
+    return folded
+
+
+def normalize_message(raw: bytes) -> bytes:
+    return _raw_fold(_mime_normalize(raw))
+
+
+# ── LMTP DATA phase ───────────────────────────────────────────────────────────
+
+def _lmtp_data(conn: smtplib.LMTP, message: bytes) -> tuple[int, bytes]:
+    """
+    Send the DATA command and message body with complete control over encoding.
+
+    WHY NOT smtplib.data():
+        smtplib.data() applies _quote_periods() (dot-stuffing) internally,
+        which can push a 990-char line beginning with '.' to 991 chars.
+        It also sends the message bytes as-is without normalising line endings
+        to CRLF, so a BytesGenerator \n-only message is sent with bare \n,
+        and the length the server measures includes the \n but not a \r.
+        Implementing DATA ourselves gives us a single, verifiable code path:
+          1. Normalise all line endings to CRLF
+          2. Apply dot-stuffing ourselves
+          3. Measure every line AFTER stuffing and fold if still too long
+          4. Send the complete payload in one write
+
+    Returns (smtp_code, response_bytes).
+    Raises smtplib.SMTPDataError if the server rejects the DATA command
+    (pre-354) itself.
+    """
+    # ── Issue DATA command and wait for "354 Go ahead" ────────────────────
+    conn.putcmd("data")
+    code, resp = conn.getreply()
+    if code != 354:
+        raise smtplib.SMTPDataError(code, resp)
+
+    # ── Step 1: normalise line endings to CRLF ───────────────────────────
+    # Split on \n only (see _raw_fold rationale).  Strip one trailing \r
+    # from each segment (the \r from an existing \r\n pair); reassemble
+    # with canonical \r\n.  Bare \r characters in the middle of a segment
+    # are preserved — they will be measured correctly in step 3.
+    segs = message.split(b"\n")
+    last = len(segs) - 1
+    crlf_parts: list[bytes] = []
+    for i, seg in enumerate(segs):
+        ct = seg[:-1] if seg.endswith(b"\r") else seg
+        crlf_parts.append(ct + (b"\r\n" if i < last else b""))
+    crlf_msg = b"".join(crlf_parts)
+
+    # ── Step 2: dot-stuffing (RFC 5321 §4.5.2) ───────────────────────────
+    # Any line that begins with '.' must be prefixed with an additional '.'
+    # so the receiver can distinguish content from the end-of-data marker.
+    # We split on \r\n, prefix qualifying lines, then rejoin.
+    lines = crlf_msg.split(b"\r\n")
+    stuffed: list[bytes] = [
+        b"." + ln if ln.startswith(b".") else ln
+        for ln in lines
+    ]
+
+    # ── Step 3: verify lengths AFTER dot-stuffing; fold if needed ─────────
+    # This is the check that smtplib.data() never performs.
+    long = [(i, len(ln)) for i, ln in enumerate(stuffed, 1)
+            if len(ln) > MAX_LINE]
+    if long:
+        log.warning("_lmtp_data: %d line(s) > %d bytes after dot-stuffing",
+                    len(long), MAX_LINE)
+        for lineno, length in long:
+            log.debug("  post-stuff line %d: %d bytes — %r…",
+                      lineno, length, stuffed[lineno - 1][:120])
+        folded: list[bytes] = []
+        for ln in stuffed:
+            if len(ln) <= MAX_LINE:
+                folded.append(ln)
+                continue
+            fold_at = 76 if _B64_RE.match(ln) else MAX_LINE
+            while len(ln) > fold_at:
+                folded.append(ln[:fold_at])
+                ln = ln[fold_at:]
+            folded.append(ln)
+        stuffed = folded
+
+    mx = max((len(ln) for ln in stuffed), default=0)
+    log.debug("_lmtp_data: %d lines; max content length %d bytes", len(stuffed), mx)
+
+    # ── Step 4: assemble final payload ───────────────────────────────────
+    # Rejoin with CRLF, ensure the message ends with CRLF, append the
+    # SMTP end-of-data marker (lone dot on its own line).
+    payload = b"\r\n".join(stuffed)
+    if not payload.endswith(b"\r\n"):
+        payload += b"\r\n"
+    payload += b".\r\n"
+
+    # ── Step 5: send and read the per-recipient LMTP response ─────────────
+    conn.send(payload)
+    code, resp = conn.getreply()
+    return code, resp
+
+
+# ── LMTP delivery ─────────────────────────────────────────────────────────────
+
+def deliver(recipient: str, sender: str, message: bytes) -> int:
+    """Open LMTP, deliver, close cleanly.  Returns an exit code; never raises."""
+    conn: smtplib.LMTP | None = None
+    exit_code = EX_TEMPFAIL
+
+    try:
+        log.debug("Connecting to LMTP %s:%d", LMTP_HOST, LMTP_PORT)
+        conn = smtplib.LMTP(LMTP_HOST, LMTP_PORT)
+
+        # LHLO — smtplib.LMTP sets ehlo_msg = b'lhlo'.
+        # Must be sent before MAIL FROM when bypassing sendmail().
+        code, resp = conn.ehlo()
+        if code != 250:
+            log.error("LHLO rejected: %d %s", code, resp.decode(errors="replace"))
+            exit_code = EX_TEMPFAIL
+            return exit_code
+        log.debug("LHLO accepted")
+
+        # MAIL FROM — no SIZE parameter.
+        # smtplib.sendmail() auto-appends SIZE=N which Mailman 3's aiosmtpd
+        # mis-reports as "500 Line too long" when the size exceeds its
+        # max_message_size.  Calling mail() directly omits SIZE entirely.
+        log.debug("MAIL FROM:<%s>", sender)
+        code, resp = conn.mail(sender)
+        if code != 250:
+            log.error("MAIL FROM rejected: %d %s", code, resp.decode(errors="replace"))
+            exit_code = 1 if code >= 500 else EX_TEMPFAIL
+            return exit_code
+
+        # RCPT TO
+        log.debug("RCPT TO:<%s>", recipient)
+        code, resp = conn.rcpt(recipient)
+        if code not in (250, 251):
+            log.error("RCPT TO rejected: %d %s", code, resp.decode(errors="replace"))
+            exit_code = 1 if code >= 500 else EX_TEMPFAIL
+            return exit_code
+
+        # DATA — our own implementation; see _lmtp_data() docstring.
+        log.debug("DATA (%d bytes)", len(message))
+        code, resp = _lmtp_data(conn, message)
+        if code == 250:
+            log.info("Delivered to <%s> via LMTP", recipient)
+            exit_code = 0
+        else:
+            log.error("DATA rejected for <%s>: %d %s",
+                      recipient, code, resp.decode(errors="replace"))
+            exit_code = 1 if code >= 500 else EX_TEMPFAIL
+
+    except smtplib.SMTPDataError as exc:
+        log.error("DATA command error for <%s>: %d %s",
+                  recipient, exc.smtp_code,
+                  exc.smtp_error.decode(errors="replace"))
+        exit_code = 1 if exc.smtp_code >= 500 else EX_TEMPFAIL
+
+    except smtplib.SMTPConnectError as exc:
+        log.error("Cannot connect to LMTP %s:%d — %s", LMTP_HOST, LMTP_PORT, exc)
+        exit_code = EX_TEMPFAIL
+
+    except smtplib.SMTPServerDisconnected as exc:
+        log.error("Mailman LMTP disconnected unexpectedly: %s", exc)
+        exit_code = EX_TEMPFAIL
+
+    except (smtplib.SMTPException, OSError, socket.error) as exc:
+        log.error("LMTP error for <%s>: %s", recipient, exc)
+        exit_code = EX_TEMPFAIL
+
+    finally:
+        if conn is not None:
+            try:
+                conn.quit()
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return exit_code
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        sys.exit(f"Usage: {sys.argv[0]} <recipient@domain>")
+
+    recipient = sys.argv[1]
+    sender    = os.environ.get("SENDER", "").strip()
+    log.debug("recipient=%s  sender=%s", recipient, sender or "<>")
+
+    message = sys.stdin.buffer.read()
+    if not message:
+        log.error("Empty message on stdin — nothing to deliver")
+        sys.exit(1)
+
+    log.debug("Raw message size: %d bytes", len(message))
+    message = strip_mbox_from_line(message)
+    message = normalize_message(message)
+
+    sys.exit(deliver(recipient, sender, message))
+
+
+if __name__ == "__main__":
+    main()
